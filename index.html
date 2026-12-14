@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DELUX GROUP PDV 360 • Makes + By • Gestão por bairro</title>
+<!-- Revisão de sincronização incremental 2026-12-14. Mesmo projeto e coleções Firebase. -->
 <script>
 // Crypto.subtle used by the local demo login requires a secure context.
 // Never downgrade authentication to plaintext or a weak hash.
@@ -325,6 +326,10 @@ function saleSyncState(s){return s.syncStatus==='firebase_confirmed'&&s.firebase
 // estoque/pagamentos atomicamente. Esta camada nao libera Firestore nem simula sucesso.
 const SALE_RETRY_INTERVAL_MS=60000;
 let saleSyncBusy=false;
+let deluxMutationDepth=0;
+let saleRetryAfter=0, saleQuotaDelay=0;
+function deluxQuotaError(e){return /resource[-_ ]exhausted|quota.{0,30}exceed|quota excedida/i.test(String(e?.code||'')+' '+String(e?.message||e||''));}
+function deluxDelaySales(){saleQuotaDelay=Math.min(3600000,saleQuotaDelay?2*saleQuotaDelay:600000);saleRetryAfter=Date.now()+saleQuotaDelay;}
 let saleSyncLastCheck=null;
 function pendingSales(){return (db.sales||[]).filter(s=>s.status!=='cancelada'&&saleSyncState(s)!=='firebase_confirmed')}
 function retryTimeLabel(s){return s.syncLastAttemptAt?new Date(s.syncLastAttemptAt).toLocaleString('pt-BR'):'Aguardando primeira tentativa'}
@@ -335,7 +340,7 @@ function pendingSalesMarkup(){
 }
 function renderPendingSales(){for(const id of ['pendingSalesPdv','pendingSalesSettings']){const el=document.getElementById(id);if(el)el.innerHTML=pendingSalesMarkup()}}
 async function retryPendingSales(force=false){
- if(saleSyncBusy)return;
+ if(saleSyncBusy||deluxMutationDepth||Date.now()<saleRetryAfter||!window.deluxCloud?.canSendSales?.())return;
  saleSyncLastCheck=new Date().toISOString();
  // Sem uma função segura autenticada, manter vendas locais e nao fingir sincronizacao.
  const sender=window.deluxSendSaleToFirebase;
@@ -362,7 +367,7 @@ async function retryPendingSales(force=false){
     if(result?.committed===true&&result?.saleId===id&&result?.firebaseConfirmedAt){
      sale.syncStatus='firebase_confirmed';
      sale.firebaseConfirmedAt=String(result.firebaseConfirmedAt);
-     sale.syncLastError='';
+     sale.syncLastError='';saleQuotaDelay=0;saleRetryAfter=0;
      if(!save()){
       // O proximo ciclo repete idempotentemente; o backend nao pode duplicar.
       sale.syncStatus='local_only';sale.firebaseConfirmedAt=null;
@@ -372,9 +377,9 @@ async function retryPendingSales(force=false){
      sale.syncLastError='Servidor não confirmou a gravação';
      save();
     }
-   }catch(err){sale.syncLastError=String(err?.message||'Falha de conexão').slice(0,180);save();}
+   }catch(err){sale.syncLastError=String(err?.message||'Falha de conexão').slice(0,180);save();if(deluxQuotaError(err)){deluxDelaySales();break;}}
   }
- }finally{saleSyncBusy=false;renderSalesPersistence()}
+ }finally{saleSyncBusy=false;renderSalesPersistence();window.deluxCloud?.scheduleApply?.()}
 }
 window.addEventListener('online',()=>retryPendingSales());
 setInterval(()=>retryPendingSales(),SALE_RETRY_INTERVAL_MS);
@@ -938,7 +943,7 @@ function finishSale(){
  }catch(e){db=JSON.parse(snapshot);toast(e.message,true)}
 }
 const finishSaleOriginal=finishSale;
-finishSale=function(){if(mixedPaymentMode)return finishSaleOriginal();if(!currentAccount||!cart.length)return finishSaleOriginal();if(!singlePaymentMethod)return toast('Selecione a forma de pagamento',true);const target=cents(cartValues().total),method=singlePaymentMethod,raw=document.getElementById('singleCashReceived').value;const received=method==='Dinheiro'&&raw!==''?cents(raw):target;if(received<target)return toast('Dinheiro recebido inferior ao total',true);partialPayments=target>0?[{method,amount:reais(target),received:method==='Dinheiro'?reais(received):null,change:method==='Dinheiro'?reais(received-target):0}]:[];try{return finishSaleOriginal()}finally{if(!mixedPaymentMode)partialPayments=[];}};
+finishSale=function(){if(!window.deluxCloud?.canSendSales?.())return toast('Aguarde a primeira sincronização do Firebase antes de vender.',true);if(deluxMutationDepth)return toast('Aguarde a conclusão da alteração administrativa.',true);if(mixedPaymentMode)return finishSaleOriginal();if(!currentAccount||!cart.length)return finishSaleOriginal();if(!singlePaymentMethod)return toast('Selecione a forma de pagamento',true);const target=cents(cartValues().total),method=singlePaymentMethod,raw=document.getElementById('singleCashReceived').value;const received=method==='Dinheiro'&&raw!==''?cents(raw):target;if(received<target)return toast('Dinheiro recebido inferior ao total',true);partialPayments=target>0?[{method,amount:reais(target),received:method==='Dinheiro'?reais(received):null,change:method==='Dinheiro'?reais(received-target):0}]:[];try{return finishSaleOriginal()}finally{if(!mixedPaymentMode)partialPayments=[];}};
 // Scanner HID: captura global por sequência rápida; prefixo F9 recomendado para códigos curtos/campos de edição.
 (function(){let buffer='',last=0,start=0,origin=null,oldValue='',selection=null,prefixed=false;function reset(){buffer='';last=0;origin=null;prefixed=false;}document.addEventListener('keydown',e=>{if(!currentAccount||!document.getElementById('pdv').classList.contains('active')||!document.getElementById('authScreen').hidden||e.ctrlKey||e.metaKey||e.altKey||e.isComposing){reset();return;}const t=performance.now(),el=e.target;if(prefixed&&t-last>1500)reset();const editable=el instanceof HTMLInputElement||el instanceof HTMLTextAreaElement||el?.isContentEditable;if(e.key==='F9'){reset();prefixed=true;last=t;start=t;e.preventDefault();e.stopImmediatePropagation();return;}if(e.key==='Enter'){const code=buffer,valid=code&&t-last<150&&(prefixed||(!editable&&code.length>=1)||(code.length>=4&&last-start<=code.length*40));const match=valid?sellableProducts().find(p=>String(p.barcode).toUpperCase()===code.toUpperCase()):null;if(match){e.preventDefault();e.stopImmediatePropagation();if(!prefixed&&origin===el&&editable&&'value' in el){el.value=el.id==='saleSearch'?'':oldValue;try{if(selection)el.setSelectionRange(...selection)}catch(_){}if(el.id==='discount')renderCart();if(el.id==='saleSearch')suggestSale();}addToCart(match.id);}else if(prefixed||(valid&&!editable)){e.preventDefault();e.stopImmediatePropagation();toast('Código não localizado nesta loja',true);}reset();return;}if(e.key.length!==1||!/^[a-zA-Z0-9-]$/.test(e.key)){reset();return;}if(t-last>100&&!prefixed)reset();if(!buffer){origin=el;oldValue=editable&&'value' in el?el.value:'';selection=editable&&typeof el.selectionStart==='number'?[el.selectionStart,el.selectionEnd]:null;start=t;}buffer+=e.key;last=t;if(prefixed||!editable){e.preventDefault();e.stopImmediatePropagation();}},true)})();
 function uniqueBarcode(){let n=1;const codes=new Set(db.products.map(p=>p.barcode).filter(Boolean));while(codes.has('DLX'+String(n).padStart(6,'0')))n++;return 'DLX'+String(n).padStart(6,'0')}
@@ -1336,7 +1341,7 @@ const deluxOldLogout=logout;
 logout=function(){if(window.deluxCloud?.logout){window.deluxCloud.logout()}deluxOldLogout()};
 function deluxCloudStatus(){window.deluxCloud?.showStatus?.()}
 function deluxCloudSeed(){window.deluxCloud?.seed?.()}
-function deluxCloudRefresh(){window.deluxCloud?.refresh?.()}
+function deluxCloudRefresh(){window.deluxCloud?.manualRefresh?.().catch(e=>toast('Não foi possível atualizar: '+e.message,true))}
 function deluxBridgeReady(){
  const form=document.getElementById('authForm');form.removeEventListener('submit',deluxPendingLogin);
  form.addEventListener('submit',async ev=>{
@@ -1497,7 +1502,7 @@ window.deluxSendSaleToFirebase=async sale=>{if(!window.deluxCloud?.authorized())
 <script type="module">
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-app.js';
 import {getAuth, signInWithEmailAndPassword, signOut, createUserWithEmailAndPassword, onAuthStateChanged, setPersistence, browserSessionPersistence} from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-auth.js';
-import {getFirestore,doc,getDoc,getDocFromServer,getDocs,collection,query,where,setDoc,deleteDoc,writeBatch,runTransaction,serverTimestamp} from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-firestore.js';
+import {getFirestore,doc,getDoc,getDocFromServer,getDocs,collection,query,where,onSnapshot,setDoc,deleteDoc,writeBatch,runTransaction,serverTimestamp} from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-firestore.js';
 const config={apiKey:'AIzaSyDWFnMNYuiNR8wKnw9p7PXHfP9-EifdL2g',authDomain:'delux-group-pdv-360.firebaseapp.com',projectId:'delux-group-pdv-360',storageBucket:'delux-group-pdv-360.firebasestorage.app',messagingSenderId:'418624685353',appId:'1:418624685353:web:332ab33451b395efd4e338',measurementId:'G-NLQHLDCK5L'};
 const app=initializeApp(config),auth=getAuth(app),firestore=getFirestore(app);
 // Conservar apenas para a primeira importação, antes de baixar o banco vazio.
@@ -1507,10 +1512,10 @@ const email=u=>u.toLowerCase()+'@auth.deluxgroup.com.br';
 const stockDoc=(st,prod)=>doc(firestore,'estoques',st+'__'+prod);
 const clean=o=>JSON.parse(JSON.stringify(o));
 const textError=e=>(e?.code==='permission-denied'?'Permissão negada. Confira as regras publicadas e os campos role, active e store do usuário Firebase.':e?.message||String(e));
-function stateText(){return !profile?'Firebase: login necessário':!authorized()?'Firebase: sessão alterada • entre novamente':!navigator.onLine?'Firebase offline • vendas locais pendentes':loaded?'Firebase conectado • '+profile.username:'Firebase: carregando dados'}
+function stateText(){return !profile?'Firebase: login necessário':!authorized()?'Firebase: sessão alterada • entre novamente':!navigator.onLine?'Firebase offline • vendas locais pendentes':lastError?'Firebase: '+lastError:loaded?'Firebase • sincronização em tempo real • '+profile.username:'Firebase: carregando dados'}
 function showStatus(){
  const el=document.getElementById('cloudSetupStatus');if(el)el.innerHTML='<b>'+stateText()+'</b>'+(lastError?'<p>'+esc(lastError)+'</p>':'')+'<p>Projeto: delux-group-pdv-360 | Conta: '+esc(profile?.username||'Não autenticada')+'</p>';
- const detail=document.getElementById('cloudSyncDetail');if(detail)detail.innerHTML='<div class="hint">O Firebase é a fonte oficial do catálogo e estoque. Vendas não confirmadas ficam no computador e são reenviadas a cada minuto. Apenas vendas são toleradas offline.</div>';
+ const detail=document.getElementById('cloudSyncDetail');if(detail)detail.innerHTML='<div class="hint">O Firebase é a fonte oficial do catálogo e estoque. Sincronização incremental por alterações do servidor. Vendas não confirmadas ficam no computador; reenvio automático a cada minuto, com pausa progressiva se a cota for excedida. Apenas vendas são toleradas offline.</div>';
  const s=document.getElementById('syncStatus');if(s)s.textContent=stateText();
 }
 function authorized(){return !!profile&&!!auth.currentUser&&profile.id===auth.currentUser.uid&&profile.active===true}
@@ -1520,37 +1525,36 @@ async function signIn(username,password){
  await setPersistence(auth,browserSessionPersistence); // Sessão isolada por aba: ADM não troca o vendedor em outra aba.
  const credential=await signInWithEmailAndPassword(auth,email(username),password);
  let record;
- try{record=await getDoc(doc(firestore,'usuarios',credential.user.uid))}catch(e){await signOut(auth);throw Error('Não foi possível validar permissões no Firestore: '+textError(e))}
+ try{record=await getDocFromServer(doc(firestore,'usuarios',credential.user.uid))}catch(e){await signOut(auth);throw Error('Não foi possível validar permissões no Firestore: '+textError(e))}
  if(!record.exists()){await signOut(auth);throw Error('Este usuário não possui documento de perfil na coleção usuarios.');}
  const userData=record.data();
  if(userData.active!==true){await signOut(auth);throw Error('Perfil Firebase inativo ou sem active=true. Abra Firestore > usuarios e defina active como boolean true.');}
  if(!['admin','loja','backup'].includes(userData.role)||userData.username!==username){await signOut(auth);throw Error('Perfil incompatível: confira username e role (admin/loja/backup) no Firestore.');}
  if(userData.role==='loja'&&(!userData.store||typeof userData.store!=='string')){await signOut(auth);throw Error('Vendedor sem ID de bairro válido no campo store do Firestore.');}
- profile={id:credential.user.uid,...record.data()};loaded=false;lastError='';showStatus();return profile;
+ stopLiveSync();profile={id:credential.user.uid,...record.data()};loaded=false;lastError='';showStatus();return profile;
 }
 
 // Módulos compartilhados: cada registro possui um documento próprio.
 // Nada é considerado sincronizado antes de uma confirmação do servidor.
 const sharedCollections={cash:'caixa',comms:'mensagens',transfers:'transferencias',moves:'movimentacoes',saleAudit:'auditoriaVendas',stockAudit:'auditoriaEstoque'};
 const sharedMutable=['cash','comms','moves','saleAudit','stockAudit'];
-async function loadSharedModules(isAdmin){
- const read=async (name,filter=null)=>{
-   const base=collection(firestore,name);
-   const snapshot=await getDocs(filter?query(base,where(...filter)):base);
+function loadSharedModules(isAdmin){
+ const read=(name,filter=null)=>{
+   const snapshot=liveData(name);
    return snapshot.docs.map(d=>({id:d.id,...d.data()}));
  };
- const all=await Promise.all([
-   isAdmin?read('caixa'):Promise.resolve([]),
+ const all=[
+   isAdmin?read('caixa'):[],
    isAdmin?read('mensagens'):read('mensagens',['store','in',['all',profile.store]]),
-   isAdmin?read('transferencias'):Promise.resolve([]),
-   isAdmin?read('movimentacoes'):Promise.resolve([]),
-   isAdmin?read('auditoriaVendas'):Promise.resolve([]),
-   isAdmin?read('auditoriaEstoque'):Promise.resolve([]),
-   isAdmin?read('metas'):getDoc(doc(firestore,'metas',profile.store)).then(d=>d.exists()?[{id:d.id,...d.data()}]:[]),
-   isAdmin?read('preparacoesFiscais'):Promise.resolve([]),
+   isAdmin?read('transferencias'):[],
+   isAdmin?read('movimentacoes'):[],
+   isAdmin?read('auditoriaVendas'):[],
+   isAdmin?read('auditoriaEstoque'):[],
+   isAdmin?read('metas'):(liveData('metas').exists()?[{id:profile.store,...liveData('metas').data()}]:[]),
+   isAdmin?read('preparacoesFiscais'):[],
    isAdmin?read('leituras'):read('leituras',['uid','==',auth.currentUser.uid]),
-   getDoc(doc(firestore,'configuracoes','menu'))
- ]);
+   liveData('configuracoes')
+ ];
  const [cash,comms,transfers,moves,saleAudit,stockAudit,goals,fiscal,reads,menu]=all;
  if(isAdmin){db.cash=cash;db.transfers=transfers;db.moves=moves;db.saleAudit=saleAudit;db.stockAudit=stockAudit;}
  db.comms=comms;
@@ -1658,38 +1662,106 @@ async function saveFiscalDraft(saleId,draft){
  const ref=doc(firestore,'preparacoesFiscais',saleId);
  if(draft)await setDoc(ref,clean(draft));else await deleteDoc(ref);
 }
-async function refresh(){
- if(!authorized())throw Error('Entre no Firebase');if(checking)return;checking=true;
+// Sincronização incremental: cada consulta mantém um listener, sem releitura periódica.
+// Snapshots de cache ou com gravações locais pendentes não são confirmação do servidor.
+let liveSession=null,applyTimer=null,reconnectTimer=null,reconnectDelay=0,liveDirty=false;
+let lastLiveAt=0;
+function liveData(name){const snap=liveSession?.snapshots.get(name);if(!snap)throw Error('Aguardando sincronização: '+name);return snap;}
+function stopLiveSync(){
+ clearTimeout(applyTimer);applyTimer=null;clearTimeout(reconnectTimer);reconnectTimer=null;
+ const old=liveSession;liveSession=null;liveDirty=false;
+ if(old){clearTimeout(old.timeout);for(const unsub of old.unsubs)try{unsub()}catch(_){};if(!old.settled){old.settled=true;old.reject(Error('Sincronização encerrada'));}}
+}
+function queueReconnect(){
+ if(reconnectTimer||!authorized()||!navigator.onLine)return;
+ reconnectDelay=Math.min(3600000,reconnectDelay?reconnectDelay*2:300000);
+ reconnectTimer=setTimeout(()=>{reconnectTimer=null;if(authorized()&&navigator.onLine)refresh().catch(()=>{});},reconnectDelay);
+}
+function failLive(session,e){
+ if(liveSession!==session)return;
+ lastError=textError(e);if(deluxQuotaError(e)){deluxDelaySales();reconnectDelay=Math.max(reconnectDelay,300000);lastError='Cota Firebase excedida. Sincronização em pausa; vendas locais preservadas.';}
+ if(!session.settled){session.settled=true;session.reject(e);}
+ stopLiveSync();showStatus();queueReconnect();
+}
+function startLiveSync(){
+ if(!authorized())return Promise.reject(Error('Entre no Firebase'));
+ if(liveSession)return liveSession.promise;
+ const p=profile,isAdmin=p.role==='admin',isBackup=p.role==='backup';
+ const col=n=>collection(firestore,n), own=(n)=>query(col(n),where('store','==',p.store));
+ const targets=[['perfil',doc(firestore,'usuarios',p.id)]];
+ if(!isBackup){
+  targets.push(['bairros',col('bairros')],['produtos',col('produtos')],['estoques',isAdmin?col('estoques'):own('estoques')],['vendas',isAdmin?col('vendas'):own('vendas')],['mensagens',isAdmin?col('mensagens'):query(col('mensagens'),where('store','in',['all',p.store]))],['metas',isAdmin?col('metas'):doc(firestore,'metas',p.store)],['leituras',isAdmin?col('leituras'):query(col('leituras'),where('uid','==',p.id))],['configuracoes',doc(firestore,'configuracoes','menu')]);
+  if(isAdmin)for(const name of ['usuarios','caixa','transferencias','movimentacoes','auditoriaVendas','auditoriaEstoque','preparacoesFiscais'])targets.push([name,col(name)]);
+ }
+ const session={snapshots:new Map(),unsubs:[],settled:false,expected:targets.length,uid:p.id};
+ session.promise=new Promise((resolve,reject)=>{session.resolve=resolve;session.reject=reject});
+ liveSession=session;
+ session.timeout=setTimeout(()=>failLive(session,Error('Não foi possível confirmar a leitura inicial no Firebase. Confira conexão e cota.')),45000);
+ for(const [name,target] of targets){
+  if(liveSession!==session)break;
+  const unsub=onSnapshot(target,{includeMetadataChanges:true},snap=>{
+   if(liveSession!==session||!authorized()||profile.id!==session.uid)return;
+   if(snap.metadata.fromCache||snap.metadata.hasPendingWrites)return;
+   if(name==='perfil'){const latest=snap.data();if(!snap.exists()||latest.active!==true||latest.role!==profile.role||latest.store!==profile.store){if(!session.settled){session.settled=true;session.reject(Error('Acesso alterado. Entre novamente.'));}window.logout();return;}}
+   const prev=session.snapshots.get(name);
+   session.snapshots.set(name,snap);
+   // Metadados/reconexão sem alteração de conteúdo não redesenham as telas.
+   const changed=!prev||(Array.isArray(snap.docs)?JSON.stringify(prev.docs.map(d=>[d.id,d.data()]))!==JSON.stringify(snap.docs.map(d=>[d.id,d.data()])):JSON.stringify(prev.data())!==JSON.stringify(snap.data()));
+   if(changed){liveDirty=true;scheduleApply();}
+  },e=>failLive(session,e));
+  session.unsubs.push(unsub);
+ }
+ return session.promise;
+}
+function scheduleApply(){
+ if(!liveSession||!liveDirty||applyTimer||liveSession.snapshots.size!==liveSession.expected)return;
+ applyTimer=setTimeout(()=>{applyTimer=null;applyLive()},350);
+}
+function applyLive(){
+ const session=liveSession;
+ if(!session||!authorized()||!liveDirty||session.snapshots.size!==session.expected)return;
+ if(deluxMutationDepth||saleSyncBusy){scheduleApply();return;}
+ const oldDb=structuredClone(db),oldAccounts=accounts,oldStore=currentStore;
  try{
-  const liveProfile=await getDocFromServer(doc(firestore,'usuarios',profile.id));const latest=liveProfile.data();if(!liveProfile.exists()||latest.active!==true||latest.role!==profile.role||latest.store!==profile.store){window.logout();throw Error('Acesso alterado. Entre novamente.');}
-  const isAdmin=profile.role==='admin', isBackup=profile.role==='backup';
-  if(isBackup){loaded=true;showStatus();return;}
-  const [ss,pp,qq,vv]=await Promise.all([
-   getDocs(collection(firestore,'bairros')),
-   getDocs(collection(firestore,'produtos')),
-   getDocs(isAdmin?collection(firestore,'estoques'):query(collection(firestore,'estoques'),where('store','==',profile.store))),
-   getDocs(isAdmin?collection(firestore,'vendas'):query(collection(firestore,'vendas'),where('store','==',profile.store)))
-  ]);
-  const serverStores=ss.docs.map(x=>({id:x.id,...x.data()}));
-  const serverProducts=pp.docs.map(x=>({id:x.id,...x.data()}));
-  const serverStock={};for(const x of qq.docs){const v=x.data();serverStock[stockKey(v.store,v.productId)]=Number(v.qty||0)}
-  const cloudSales=vv.docs.map(x=>({id:x.id,...x.data(),syncStatus:'firebase_confirmed',firebaseConfirmedAt:x.data().firebaseConfirmedAt||new Date().toISOString()}));
-
-  const cloudIDs=new Set(cloudSales.map(s=>s.id));
-  const originalPending=db.sales.filter(s=>!cloudIDs.has(s.id)&&saleSyncState(s)!=='firebase_confirmed');
-  // Nunca apaga vendas locais pendentes nem soma o estoque local com o saldo do servidor.
-  db.stores=serverStores;db.products=serverProducts;
-  if(isAdmin)db.stock=serverStock;
-  else{for(const key of Object.keys(db.stock))if(key.startsWith(profile.store+'::'))delete db.stock[key];Object.assign(db.stock,serverStock)}
-  for(const s of originalPending){if(s.store!==profile.store&&!isAdmin)continue;for(const i of s.items||[]){const k=stockKey(s.store,i.id);if(k in db.stock)db.stock[k]=Math.max(0,db.stock[k]-Number(i.qty||0))}}
-  const salesMap=new Map();for(const s of [...db.sales,...cloudSales])salesMap.set(s.id,s);db.sales=[...salesMap.values()];
-  await loadSharedModules(isAdmin);
-  // Manter cópias locais antigas enquanto o servidor não estiver preparado; elas não são confirmadas.
-  if(!save())throw Error('Falha ao persistir cache local');
-  if(!db.stores.some(s=>s.id===currentStore))currentStore=isAdmin?db.stores[0]?.id||'':profile.store;
-  if(isAdmin){const users=await getDocs(collection(firestore,'usuarios'));accounts=users.docs.map(d=>({id:d.id,...d.data()}));renderUsers();}
-  loaded=true;lastError='';renderAll();retryPendingSales();
- }catch(e){lastError=textError(e);showStatus();throw e}finally{checking=false;showStatus()}
+  const isAdmin=profile.role==='admin',isBackup=profile.role==='backup';
+  if(!isBackup){
+   const ss=liveData('bairros'),pp=liveData('produtos'),qq=liveData('estoques'),vv=liveData('vendas');
+   const serverStores=ss.docs.map(x=>({id:x.id,...x.data()}));
+   const serverProducts=pp.docs.map(x=>({id:x.id,...x.data()}));
+   const serverStock={};for(const x of qq.docs){const v=x.data();serverStock[stockKey(v.store,v.productId)]=Number(v.qty||0)}
+   const cloudSales=vv.docs.map(x=>({id:x.id,...x.data(),syncStatus:'firebase_confirmed',firebaseConfirmedAt:x.data().firebaseConfirmedAt||new Date().toISOString()}));
+   const cloudIDs=new Set(cloudSales.map(s=>s.id));
+   const originalPending=db.sales.filter(s=>!cloudIDs.has(s.id)&&saleSyncState(s)!=='firebase_confirmed');
+   db.stores=serverStores;db.products=serverProducts;
+   if(isAdmin)db.stock=serverStock;
+   else{for(const key of Object.keys(db.stock))if(key.startsWith(profile.store+'::'))delete db.stock[key];Object.assign(db.stock,serverStock)}
+   for(const s of originalPending){if(s.store!==profile.store&&!isAdmin)continue;for(const i of s.items||[]){const k=stockKey(s.store,i.id);if(k in db.stock)db.stock[k]=Math.max(0,db.stock[k]-Number(i.qty||0))}}
+   const salesMap=new Map();for(const s of [...db.sales,...cloudSales])salesMap.set(s.id,s);db.sales=[...salesMap.values()];
+   loadSharedModules(isAdmin);
+   if(!db.stores.some(s=>s.id===currentStore))currentStore=isAdmin?db.stores[0]?.id||'':profile.store;
+   if(isAdmin){accounts=liveData('usuarios').docs.map(d=>({id:d.id,...d.data()}));}
+   if(!save())throw Error('Falha ao persistir cache local');
+  }
+ }catch(e){db=oldDb;accounts=oldAccounts;currentStore=oldStore;failLive(session,e);return;}
+ const firstLoad=!loaded;liveDirty=false;loaded=true;lastError='';lastLiveAt=Date.now();reconnectDelay=0;clearTimeout(session.timeout);
+ if(!session.settled){session.settled=true;session.resolve();}
+ showStatus();try{renderAll();if(profile.role==='admin')renderUsers();}catch(e){console.error('Renderização Delux',e);}
+ // A fila mantém seu intervalo próprio, sem disparar nova leitura completa por venda.
+ if(firstLoad&&pendingSales().length)setTimeout(()=>retryPendingSales(),0);
+}
+async function refresh(){
+ if(!authorized())throw Error('Entre no Firebase');
+ if(liveSession){scheduleApply();return loaded?undefined:liveSession.promise;}
+ if(reconnectTimer)return; // respeitar pausa automática após erro de cota
+ return startLiveSync();
+}
+async function manualRefresh(){
+ if(!authorized()||!navigator.onLine)throw Error('Conexão Firebase necessária');
+ if(reconnectTimer)throw Error('Sincronização em pausa após falha. Aguarde a próxima tentativa automática.');
+ if(!liveSession)return refresh();
+ if(!loaded)return liveSession.promise;
+ // Listener ativo já recebe mudanças. Não refazer consultas completas sob demanda.
+ scheduleApply();toast('Sincronização em tempo real ativa. Última atualização: '+(lastLiveAt?new Date(lastLiveAt).toLocaleTimeString('pt-BR'):'aguardando'));
 }
 async function publishChanges(before,after){
  if(!authorized()||profile.role!=='admin')throw Error('Somente ADM pode publicar alterações');
@@ -1777,7 +1849,7 @@ async function linkExistingToStore(productId,storeId,qty,reason){
    if(qty>0||!ss.exists())tx.set(sref,{store:storeId,productId,qty:oldQty+qty,updatedAt:serverTimestamp()},{merge:true});
    if(qty>0)tx.set(moveRef,{id:opId,at:new Date().toISOString(),store:storeId,productId,delta:qty,kind:reason||'entrada',ref:'',user:profile.username,userUid:profile.id});
  });
- await refresh();
+ scheduleApply();
  return true;
 }
 async function transfer(){
@@ -1795,7 +1867,7 @@ async function transfer(){
    if(ps.exists()&&!((ps.data().stores||[]).includes(to)))tx.update(pref,{stores:[...new Set([...(ps.data().stores||[]),to])]});
    tx.set(tref,{id,at:new Date().toISOString(),from,to,productId:pid,productName:item.name,barcode:item.barcode||'',brand:item.brand,qty,reason,user:profile.username,userUid:auth.currentUser.uid});
  });db.transfers??=[];db.transfers.push({id,at:new Date().toISOString(),from,to,productId:pid,productName:item.name,barcode:item.barcode||'',brand:item.brand,qty,reason,user:profile.username});
-  document.getElementById('transferReason').value='';await refresh();toast('Transferência confirmada no Firebase.');}
+  document.getElementById('transferReason').value='';scheduleApply();toast('Transferência confirmada no Firebase.');}
  catch(e){toast('Transferência não realizada: '+textError(e),true)}
 }
 async function createStaff(){
@@ -1843,16 +1915,28 @@ async function correctSaleDate(id,oldAt,newAt,reason){
  try{await refresh()}catch(e){toast('Data gravada; atualize os relatórios para confirmar a exibição.',true)}
 }
 
-async function logout(){profile=null;loaded=false;try{await signOut(auth)}catch(e){}showStatus()}
-window.deluxCloud={ready:true,authorized,sessionExplanation,stateText,showStatus,signIn,refresh,seed,publishChanges,publishSharedChanges,acknowledgeRemote,publishSaleEdit,exportCloudBackup,saveFiscalDraft,sendSale,transfer,linkExistingToStore,createStaff,editAccount,disableStaff,setStaffActive,correctSaleDate,logout};
+async function logout(){stopLiveSync();profile=null;loaded=false;reconnectDelay=0;try{await signOut(auth)}catch(e){}showStatus()}
+window.deluxCloud={ready:true,authorized,sessionExplanation,stateText,showStatus,signIn,refresh,manualRefresh,scheduleApply,canSendSales:()=>authorized()&&loaded,seed,publishChanges,publishSharedChanges,acknowledgeRemote,publishSaleEdit,exportCloudBackup,saveFiscalDraft,sendSale,transfer,linkExistingToStore,createStaff,editAccount,disableStaff,setStaffActive,correctSaleDate,logout};
 window.deluxBridgeReady();
 onAuthStateChanged(auth,user=>{
  if(profile && (!user||user.uid!==profile.id)){
-   loaded=false;
+   stopLiveSync();loaded=false;
    lastError='Sessão Firebase encerrada ou alterada. Faça login novamente nesta aba antes de enviar vendas.';
    showStatus();renderSalesPersistence();
  }
 });
-setInterval(()=>{if(authorized()&&navigator.onLine&&!checking)refresh().catch(()=>{});},30000);
+// Ações locais que usam snapshots para rollback não podem concorrer com a aplicação de eventos remotos.
+// Nenhuma gravação, caminho de documento ou ID é modificado por esta proteção.
+for(const name of ['saveProduct','quickEntry','reuseBarcodeFromForm','linkExistingProduct','adjustStock','unlinkProductFromStore','addStore','saveStoreName','deleteStore','saveGoalSettings','saveCommunication','deleteCommunication','addCashMovement','saveMenuSetup','resetMenuSetup','acknowledgeAlert','prepareFiscalSale','cancelFiscalPreparation','saveSaleChanges','cancelSale','assignBarcode','confirmStoreTransfer','submitDateCorrection','createStaff','saveAccountEdits','deleteStaff','setStaffAccess']){
+ const fn=window[name];if(typeof fn!=='function')continue;
+ window[name]=async function(...args){
+  if(!loaded)return toast('Aguarde a sincronização inicial do Firebase.',true);
+  if(saleSyncBusy)return toast('Aguarde a confirmação da venda antes de alterar dados.',true);
+  deluxMutationDepth++;
+  try{return await fn.apply(this,args)}finally{deluxMutationDepth--;scheduleApply();}
+ };
+}
+window.addEventListener('online',()=>{if(authorized()&&!liveSession&&!reconnectTimer)refresh().catch(()=>{});});
+
 </script>
 </body></html>
